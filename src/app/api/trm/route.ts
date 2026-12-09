@@ -1,9 +1,10 @@
-import { NextResponse } from "next/server";
+import { NextResponse, after } from "next/server";
 
 const FALLBACK_TRM = 4200;
-const FRESH_TTL_MS = 30 * 60 * 1000; // 30 minutos fresco
+const FRESH_TTL_MS = 60 * 60 * 1000; // 1 hora fresco (la TRM oficial solo cambia 1 vez al día)
 const STALE_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas SWR
-const PROVIDER_TIMEOUT_MS = 2_500; // Máx 2.5s por proveedor (evita bloqueos de 17s+ en datos.gov.co)
+const PROVIDER_TIMEOUT_MS = 3_000;
+const FAILURE_BACKOFF_MS = 60_000;
 
 interface TrmPayload {
   trm: number;
@@ -14,94 +15,104 @@ interface TrmPayload {
 
 let cachedTrm: TrmPayload | null = null;
 let inFlightTrm: Promise<TrmPayload> | null = null;
+let lastFailureAt = 0;
+
+function formatErrorBrief(err: unknown): string {
+  if (err instanceof Error) {
+    const cause = (err as Error & { cause?: unknown }).cause;
+    const causeMsg = cause instanceof Error ? ` (${cause.message})` : "";
+    return `${err.name}: ${err.message}${causeMsg}`;
+  }
+  return String(err);
+}
+
+async function fetchDolarApiTrm(): Promise<TrmPayload> {
+  const res = await fetch("https://co.dolarapi.com/v1/trm", {
+    signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`dolarapi HTTP ${res.status}`);
+  const data = (await res.json()) as { valor?: number | string; fechaActualizacion?: string };
+  const parsed = parseFloat(String(data?.valor ?? ""));
+  if (isNaN(parsed) || parsed <= 2500 || parsed >= 10000) {
+    throw new Error("dolarapi invalid TRM value");
+  }
+  return {
+    trm: parsed,
+    source: "DolarApi Colombia (TRM Oficial)",
+    updatedAt: data.fechaActualizacion || new Date().toISOString(),
+    fetchedAt: Date.now(),
+  };
+}
+
+async function fetchDatosGovTrm(): Promise<TrmPayload> {
+  const res = await fetch(
+    "https://www.datos.gov.co/resource/32sa-8pi3.json?$limit=1&$order=vigenciadesde%20DESC",
+    {
+      signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+      cache: "no-store",
+    }
+  );
+  if (!res.ok) throw new Error(`datos.gov.co HTTP ${res.status}`);
+  const data = (await res.json()) as Array<{ valor?: number | string; vigenciadesde?: string }>;
+  if (!Array.isArray(data) || data.length === 0 || !data[0]?.valor) {
+    throw new Error("datos.gov.co empty payload");
+  }
+  const parsed = parseFloat(String(data[0].valor));
+  if (isNaN(parsed) || parsed <= 2500 || parsed >= 10000) {
+    throw new Error("datos.gov.co invalid TRM value");
+  }
+  return {
+    trm: parsed,
+    source: "Superfinanciera (Datos Abiertos Colombia)",
+    updatedAt: data[0].vigenciadesde || new Date().toISOString(),
+    fetchedAt: Date.now(),
+  };
+}
+
+async function fetchExchangeRateApiTrm(): Promise<TrmPayload> {
+  const res = await fetch("https://open.er-api.com/v6/latest/USD", {
+    signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`open.er-api HTTP ${res.status}`);
+  const data = (await res.json()) as { rates?: { COP?: number | string }; time_last_update_utc?: string };
+  const parsed = parseFloat(String(data?.rates?.COP ?? ""));
+  if (isNaN(parsed) || parsed <= 2500 || parsed >= 10000) {
+    throw new Error("open.er-api invalid COP value");
+  }
+  return {
+    trm: parsed,
+    source: "ExchangeRate-API",
+    updatedAt: data.time_last_update_utc || new Date().toISOString(),
+    fetchedAt: Date.now(),
+  };
+}
 
 async function fetchLiveTrm(): Promise<TrmPayload> {
   if (inFlightTrm) return inFlightTrm;
 
   inFlightTrm = (async () => {
-    // 1. Fuente Primaria: Datos Abiertos de Colombia (Superintendencia Financiera de Colombia)
+    // Carrera en paralelo entre fuentes oficiales de TRM (si datos.gov.co hace timeout, DolarApi responde en ~200ms sin bloqueos ni warnings)
     try {
-      const res = await fetch(
-        "https://www.datos.gov.co/resource/32sa-8pi3.json?$limit=1&$order=vigenciadesde%20DESC",
-        {
-          signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-          next: { revalidate: 1800 },
-        }
-      );
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data) && data.length > 0 && data[0].valor) {
-          const parsed = parseFloat(String(data[0].valor));
-          if (!isNaN(parsed) && parsed > 2500 && parsed < 10000) {
-            const payload: TrmPayload = {
-              trm: parsed,
-              source: "Superfinanciera (Datos Abiertos Colombia)",
-              updatedAt: data[0].vigenciadesde || new Date().toISOString(),
-              fetchedAt: Date.now(),
-            };
-            cachedTrm = payload;
-            return payload;
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("Primary TRM fetch (datos.gov.co) timed out or failed, trying secondary:", err);
+      const winner = await Promise.any([fetchDolarApiTrm(), fetchDatosGovTrm()]);
+      cachedTrm = winner;
+      lastFailureAt = 0;
+      return winner;
+    } catch {
+      // Ambas fuentes oficiales fallaron; intentar fuente terciaria
     }
 
-    // 2. Fuente Secundaria: DolarApi Colombia (TRM Oficial del Día)
     try {
-      const res = await fetch("https://co.dolarapi.com/v1/trm", {
-        signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-        next: { revalidate: 1800 },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.valor) {
-          const parsed = parseFloat(String(data.valor));
-          if (!isNaN(parsed) && parsed > 2500 && parsed < 10000) {
-            const payload: TrmPayload = {
-              trm: parsed,
-              source: "DolarApi Colombia (TRM Oficial)",
-              updatedAt: data.fechaActualizacion || new Date().toISOString(),
-              fetchedAt: Date.now(),
-            };
-            cachedTrm = payload;
-            return payload;
-          }
-        }
-      }
+      const tertiary = await fetchExchangeRateApiTrm();
+      cachedTrm = tertiary;
+      lastFailureAt = 0;
+      return tertiary;
     } catch (err) {
-      console.warn("Secondary TRM fetch (co.dolarapi.com) timed out or failed, trying tertiary:", err);
+      lastFailureAt = Date.now();
+      console.warn(`[api/trm] All TRM providers failed: ${formatErrorBrief(err)}`);
     }
 
-    // 3. Fuente Terciaria: Open Exchange Rates API (USD -> COP)
-    try {
-      const res = await fetch("https://open.er-api.com/v6/latest/USD", {
-        signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-        next: { revalidate: 1800 },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const copRate = data?.rates?.COP;
-        if (copRate) {
-          const parsed = parseFloat(String(copRate));
-          if (!isNaN(parsed) && parsed > 2500 && parsed < 10000) {
-            const payload: TrmPayload = {
-              trm: parsed,
-              source: "ExchangeRate-API",
-              updatedAt: data.time_last_update_utc || new Date().toISOString(),
-              fetchedAt: Date.now(),
-            };
-            cachedTrm = payload;
-            return payload;
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("Tertiary TRM fetch (open.er-api.com) timed out or failed:", err);
-    }
-
-    // Si ya teníamos una TRM real previa en memoria, conservarla antes que caer a un valor fijo
     if (cachedTrm) {
       return { ...cachedTrm, fetchedAt: Date.now() };
     }
@@ -122,7 +133,7 @@ async function fetchLiveTrm(): Promise<TrmPayload> {
 }
 
 const CACHE_HEADERS = {
-  "Cache-Control": "public, s-maxage=1800, stale-while-revalidate=86400",
+  "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400",
 };
 
 export async function GET() {
@@ -143,7 +154,15 @@ export async function GET() {
       );
     }
     if (age <= STALE_TTL_MS) {
-      void fetchLiveTrm().catch(() => {});
+      if (!inFlightTrm && now - lastFailureAt >= FAILURE_BACKOFF_MS) {
+        after(async () => {
+          try {
+            await fetchLiveTrm();
+          } catch (err) {
+            console.warn(`[api/trm] Background SWR refresh failed: ${formatErrorBrief(err)}`);
+          }
+        });
+      }
       return NextResponse.json(
         {
           success: true,

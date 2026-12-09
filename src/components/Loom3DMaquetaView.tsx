@@ -445,8 +445,13 @@ export default function Loom3DMaquetaView({
     const loader = new THREE.TextureLoader();
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
 
+    const masterplanTexSrc =
+      typeof window !== "undefined" && window.innerWidth <= 820
+        ? "/loom/loom_masterplan_bg_mobile.webp?v=9"
+        : "/loom/loom_masterplan_bg_hd.webp?v=9";
+
     const masterTex = loader.load(
-      "/loom/loom_masterplan_bg.webp?v=8",
+      masterplanTexSrc,
       (t) => {
         t.colorSpace = THREE.SRGBColorSpace;
         t.anisotropy = maxAniso;
@@ -2913,7 +2918,7 @@ export default function Loom3DMaquetaView({
           className="relative w-full aspect-[16/9] rounded-xl overflow-hidden border border-white/15 bg-[#051415] cursor-crosshair"
         >
           <img
-            src="/loom/loom_masterplan_bg.webp?v=8"
+            src="/loom/loom_masterplan_bg_mobile.webp?v=9"
             alt="Masterplan Radar"
             className="w-full h-full object-fill opacity-85"
           />

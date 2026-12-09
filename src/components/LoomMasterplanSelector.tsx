@@ -87,15 +87,32 @@ export default function LoomMasterplanSelector({ lots, onSelectStage, onBack, on
   } | null>(null);
   const [mousePos, setMousePos] = useState({ x: 0, y: 0, isRightHalf: false });
   const [isMobilePortrait, setIsMobilePortrait] = useState(false);
+  const [masterplanBgSrc, setMasterplanBgSrc] = useState(() =>
+    typeof window !== "undefined" && window.matchMedia("(max-width: 820px)").matches
+      ? "/loom/loom_masterplan_bg_mobile.webp?v=9"
+      : "/loom/loom_masterplan_bg_hd.webp?v=9"
+  );
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
     const mq = window.matchMedia("(max-width: 767px) and (orientation: portrait)");
-    const update = () => setIsMobilePortrait(mq.matches);
+    const compactMq = window.matchMedia("(max-width: 820px)");
+    const update = () => {
+      setIsMobilePortrait(mq.matches);
+      setMasterplanBgSrc(
+        compactMq.matches
+          ? "/loom/loom_masterplan_bg_mobile.webp?v=9"
+          : "/loom/loom_masterplan_bg_hd.webp?v=9"
+      );
+    };
     update();
     mq.addEventListener("change", update);
-    return () => mq.removeEventListener("change", update);
+    compactMq.addEventListener("change", update);
+    return () => {
+      mq.removeEventListener("change", update);
+      compactMq.removeEventListener("change", update);
+    };
   }, []);
 
   const activeViewBox = isMobilePortrait ? "0 550 3840 1060" : "0 0 3840 2160";
@@ -167,7 +184,7 @@ export default function LoomMasterplanSelector({ lots, onSelectStage, onBack, on
       {/* Fondo difuminado esmerilado */}
       <div className="absolute inset-0 z-0 overflow-hidden pointer-events-none">
         <img
-          src="/loom/loom_masterplan_bg.webp?v=8"
+          src={masterplanBgSrc}
           alt="Blur background"
           className="w-full h-full object-cover opacity-25 blur-3xl scale-110 pointer-events-none"
         />
@@ -241,7 +258,7 @@ export default function LoomMasterplanSelector({ lots, onSelectStage, onBack, on
 
               {/* Imagen de Fondo del Masterplan Base */}
               <image
-                href="/loom/loom_masterplan_bg.webp?v=8"
+                href={masterplanBgSrc}
                 x="0"
                 y="0"
                 width="3840"
@@ -261,7 +278,7 @@ export default function LoomMasterplanSelector({ lots, onSelectStage, onBack, on
                   >
                     {/* Imagen de Fondo con Zoom y Filtros (montada únicamente en la etapa bajo hover para ahorrar 5 capas 4K en memoria) */}
                     <image
-                      href="/loom/loom_masterplan_bg.webp?v=8"
+                      href={masterplanBgSrc}
                       x="0"
                       y="0"
                       width="3840"

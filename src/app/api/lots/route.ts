@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
 import { createSign } from 'node:crypto';
 
 interface LotItem {
@@ -21,13 +21,24 @@ interface LotsCacheEntry {
   updatedAt: number;
 }
 
-const FRESH_TTL_MS = 15_000; // 15s fresco en RAM (< 1ms de respuesta)
-const STALE_TTL_MS = 300_000; // 5 min stale-while-revalidate en segundo plano
-const FETCH_TIMEOUT_MS = 4_500;
+const FRESH_TTL_MS = 30_000; // 30s fresco en RAM (< 1ms de respuesta)
+const STALE_TTL_MS = 600_000; // 10 min stale-while-revalidate en segundo plano
+const FETCH_TIMEOUT_MS = 6_000;
+const FAILURE_BACKOFF_MS = 20_000;
 
 const lotsMemoryCache = new Map<string, LotsCacheEntry>();
 const inFlightRequests = new Map<string, Promise<LotItem[]>>();
 const resolvedSheetTitleCache = new Map<string, string>();
+const lastFailureAt = new Map<string, number>();
+
+function formatErrorBrief(err: unknown): string {
+  if (err instanceof Error) {
+    const cause = (err as Error & { cause?: unknown }).cause;
+    const causeMsg = cause instanceof Error ? ` (${cause.message})` : '';
+    return `${err.name}: ${err.message}${causeMsg}`;
+  }
+  return String(err);
+}
 
 let cachedGoogleToken: { accessToken: string; expiresAt: number } | null = null;
 
@@ -173,7 +184,7 @@ async function fetchGoogleSheetViaCsv(spreadsheetId: string, gid?: string): Prom
         }
       }
     } catch (e) {
-      console.warn(`CSV fetch error for ${url}:`, e);
+      console.warn(`[api/lots] CSV fetch error (${url}): ${formatErrorBrief(e)}`);
     }
   }
   return null;
@@ -338,7 +349,7 @@ async function fetchAndCacheProjectLots(project: 'loom' | 'luwana'): Promise<Lot
           privateKey
         );
       } catch (apiErr) {
-        console.warn(`[api/lots] REST v4 fallback to CSV for ${project}:`, apiErr);
+        console.warn(`[api/lots] REST v4 fallback to CSV for ${project}: ${formatErrorBrief(apiErr)}`);
       }
     }
 
@@ -347,10 +358,12 @@ async function fetchAndCacheProjectLots(project: 'loom' | 'luwana'): Promise<Lot
     }
 
     if (!rows || rows.length < 2) {
+      lastFailureAt.set(project, Date.now());
       throw new Error('No rows returned from Google Sheet');
     }
 
     const parsedLots = parseSheetRowsToLots(rows, project);
+    lastFailureAt.delete(project);
     lotsMemoryCache.set(project, {
       lots: parsedLots,
       updatedAt: Date.now(),
@@ -361,13 +374,16 @@ async function fetchAndCacheProjectLots(project: 'loom' | 'luwana'): Promise<Lot
   inFlightRequests.set(project, loadPromise);
   try {
     return await loadPromise;
+  } catch (err) {
+    lastFailureAt.set(project, Date.now());
+    throw err;
   } finally {
     inFlightRequests.delete(project);
   }
 }
 
 const CACHE_HEADERS = {
-  'Cache-Control': 'public, s-maxage=15, stale-while-revalidate=300',
+  'Cache-Control': 'public, s-maxage=30, stale-while-revalidate=600',
 };
 
 export async function GET(request: Request) {
@@ -393,10 +409,23 @@ export async function GET(request: Request) {
     }
 
     if (age <= STALE_TTL_MS) {
-      // Respuesta instantánea (< 1ms) mientras actualiza Google Sheets en segundo plano
-      void fetchAndCacheProjectLots(project).catch((err) =>
-        console.warn(`[api/lots] Background SWR refresh failed for ${project}:`, err)
-      );
+      const lastFailed = lastFailureAt.get(project) || 0;
+      const shouldScheduleRefresh =
+        !inFlightRequests.has(project) && now - lastFailed >= FAILURE_BACKOFF_MS;
+
+      if (shouldScheduleRefresh) {
+        // Mantiene viva la instancia tras responder para completar la actualización SWR sin congelar el fetch
+        after(async () => {
+          try {
+            await fetchAndCacheProjectLots(project);
+          } catch (err) {
+            console.warn(
+              `[api/lots] Background SWR refresh failed for ${project}: ${formatErrorBrief(err)}`
+            );
+          }
+        });
+      }
+
       return NextResponse.json(
         {
           success: true,
@@ -421,7 +450,7 @@ export async function GET(request: Request) {
       { headers: CACHE_HEADERS }
     );
   } catch (error: unknown) {
-    console.error(`[api/lots] Error loading project ${project}:`, error);
+    console.error(`[api/lots] Error loading project ${project}: ${formatErrorBrief(error)}`);
 
     // Resiliencia: si hubo un corte temporal de red pero existe último inventario válido en memoria, entregarlo
     if (cached && cached.lots.length > 0) {
