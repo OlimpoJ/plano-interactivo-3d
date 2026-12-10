@@ -62,10 +62,16 @@ function AnimatedCounter({ endValue, duration = 2000 }: { endValue: number; dura
   return <>{count}</>;
 }
 
-// Intervalo exacto en milisegundos donde el video nativo muestra su propio logo en la toma aérea (5,080 ms a 9,960 ms)
-// Iniciamos el fade-out a los 4,750 ms para que a los 5,080 ms ya esté limpio, y reaparece con fade progresivo a los 9,970 ms.
-const VIDEO_LOGO_FADE_OUT_MS = 4750;
-const VIDEO_LOGO_END_MS = 9970;
+// Ventanas exactas en ms donde el video nativo (48,916 ms) muestra su propio logo o textos centrados:
+// 1) 0 ms – 10,250 ms: Logo inicial "LOOM LUXURY RESIDENCE by ALMA BEACH" (0 – 4,137 ms),
+//    breve transición aérea de 1.37 s y texto centrado "PRESENTA" (5,505 – 10,244 ms).
+//    Se mantiene oculto de forma continua para evitar parpadeo y reaparece con fade progresivo a los 10,250 ms.
+// 2) 43,700 ms – fin (48,916 ms): Iniciamos el fade-out 511 ms antes del corte del logo de cierre (44,211 ms)
+//    para que a los 44,211 ms ya esté completamente limpio y enlace sin parpadeo con el loop de retorno a 0 ms.
+const VIDEO_OVERLAY_HIDE_WINDOWS: ReadonlyArray<{ startMs: number; endMs: number }> = [
+  { startMs: 0, endMs: 10250 },
+  { startMs: 43700, endMs: Number.POSITIVE_INFINITY },
+];
 
 function LoomShowroomInner({
   initialView = "hero",
@@ -87,10 +93,12 @@ function LoomShowroomInner({
     available: 292
   });
   const heroVideoRef = useRef<HTMLVideoElement | null>(null);
-  const [hideHeroOverlayForVideoLogo, setHideHeroOverlayForVideoLogo] = useState(false);
+  // Inicia oculto porque el poster (/loom/hero_poster_loom.webp) es el fotograma 0 y ya incluye el logo nativo centrado.
+  const [hideHeroOverlayForVideoLogo, setHideHeroOverlayForVideoLogo] = useState(true);
   const [isCleanVideoView, setIsCleanVideoView] = useState(false);
 
-  // Sincronización por eventos (0% carga de bucle 60fps en CPU) para ocultar logo y contadores entre 4,750 ms y 9,970 ms
+  // Sincronización por eventos (0% carga de bucle 60fps en CPU) para ocultar logo y contadores
+  // cuando el poster/video nativo muestra su logo inicial + "PRESENTA" (0–10,250 ms) y el logo final (43,700 ms–fin).
   useEffect(() => {
     if (view !== "hero") return;
     const video = heroVideoRef.current;
@@ -108,42 +116,71 @@ function LoomShowroomInner({
 
     const syncVideoWindow = () => {
       clearTimers();
+
       const rate = video.playbackRate || 1;
       const currentMs = video.currentTime * 1000;
-      const shouldHide = currentMs >= VIDEO_LOGO_FADE_OUT_MS && currentMs < VIDEO_LOGO_END_MS;
+      const activeWindow = VIDEO_OVERLAY_HIDE_WINDOWS.find(
+        (w) => currentMs >= w.startMs && currentMs < w.endMs
+      );
+      const shouldHide = Boolean(activeWindow);
+
       setHideHeroOverlayForVideoLogo((prev) => (prev !== shouldHide ? shouldHide : prev));
 
       if (!video.paused) {
-        if (currentMs < VIDEO_LOGO_FADE_OUT_MS) {
-          fadeOutTimer = setTimeout(
-            () => setHideHeroOverlayForVideoLogo(true),
-            (VIDEO_LOGO_FADE_OUT_MS - currentMs) / rate
-          );
+        if (activeWindow && Number.isFinite(activeWindow.endMs)) {
           fadeInTimer = setTimeout(
-            () => setHideHeroOverlayForVideoLogo(false),
-            (VIDEO_LOGO_END_MS - currentMs) / rate
+            syncVideoWindow,
+            Math.max(0, Math.ceil((activeWindow.endMs - currentMs) / rate)) + 20
           );
-        } else if (currentMs < VIDEO_LOGO_END_MS) {
-          fadeInTimer = setTimeout(
-            () => setHideHeroOverlayForVideoLogo(false),
-            (VIDEO_LOGO_END_MS - currentMs) / rate
+
+          const nextAfterActive = VIDEO_OVERLAY_HIDE_WINDOWS.find(
+            (w) => w.startMs >= activeWindow.endMs
           );
+          if (nextAfterActive) {
+            fadeOutTimer = setTimeout(
+              syncVideoWindow,
+              Math.max(0, Math.ceil((nextAfterActive.startMs - currentMs) / rate)) + 20
+            );
+          }
+        } else if (!activeWindow) {
+          const nextWindow = VIDEO_OVERLAY_HIDE_WINDOWS.find((w) => w.startMs > currentMs);
+          if (nextWindow) {
+            fadeOutTimer = setTimeout(
+              syncVideoWindow,
+              Math.max(0, Math.ceil((nextWindow.startMs - currentMs) / rate)) + 20
+            );
+
+            if (Number.isFinite(nextWindow.endMs)) {
+              fadeInTimer = setTimeout(
+                syncVideoWindow,
+                Math.max(0, Math.ceil((nextWindow.endMs - currentMs) / rate)) + 20
+              );
+            }
+          }
         }
       }
     };
 
     syncVideoWindow();
+    video.addEventListener("loadeddata", syncVideoWindow);
+    video.addEventListener("canplay", syncVideoWindow);
     video.addEventListener("play", syncVideoWindow);
     video.addEventListener("playing", syncVideoWindow);
     video.addEventListener("seeked", syncVideoWindow);
     video.addEventListener("timeupdate", syncVideoWindow);
+    video.addEventListener("pause", clearTimers);
+    video.addEventListener("waiting", clearTimers);
 
     return () => {
       clearTimers();
+      video.removeEventListener("loadeddata", syncVideoWindow);
+      video.removeEventListener("canplay", syncVideoWindow);
       video.removeEventListener("play", syncVideoWindow);
       video.removeEventListener("playing", syncVideoWindow);
       video.removeEventListener("seeked", syncVideoWindow);
       video.removeEventListener("timeupdate", syncVideoWindow);
+      video.removeEventListener("pause", clearTimers);
+      video.removeEventListener("waiting", clearTimers);
     };
   }, [view]);
 
@@ -623,10 +660,10 @@ function LoomShowroomInner({
               muted
               playsInline
               preload="auto"
-              poster="/loom/hero_poster_loom.webp"
+              poster="/loom/hero_poster_loom.webp?v=2"
               className={styles.backgroundVideo}
             >
-              <source src="https://pub-4740e3c376864a1b9b475fcaa0294417.r2.dev/INICIO%20PAGINA.mp4" type="video/mp4" />
+              <source src="https://pub-4740e3c376864a1b9b475fcaa0294417.r2.dev/LOOM_PARA_PAUTAR_sin_audio_1.mp4" type="video/mp4" />
             </video>
 
             {/* Overlay con Gradientes Premium (se atenúa en modo Vista Limpia) */}
@@ -637,7 +674,7 @@ function LoomShowroomInner({
             ></div>
 
             <div className={styles.heroContentCentrado}>
-              {/* Contenedor con Fade Progresivo (se oculta en modo Vista Limpia o entre 4,750 ms y 9,970 ms cuando aparece el logo nativo del video) */}
+              {/* Contenedor con Fade Progresivo (se oculta en modo Vista Limpia o en 0–10,250 ms y 43,700 ms–fin cuando el poster/video muestra su logo o "PRESENTA") */}
               <div
                 className={`flex flex-col items-center transition-all ease-out ${
                   isCleanVideoView || hideHeroOverlayForVideoLogo
