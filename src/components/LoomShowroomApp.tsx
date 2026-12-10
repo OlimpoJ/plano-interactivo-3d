@@ -663,7 +663,7 @@ function LoomShowroomInner({
               poster="/loom/hero_poster_loom.webp?v=2"
               className={styles.backgroundVideo}
             >
-              <source src="https://pub-4740e3c376864a1b9b475fcaa0294417.r2.dev/LOOM_PARA_PAUTAR_sin_audio_1.mp4" type="video/mp4" />
+              <source src="https://pub-4740e3c376864a1b9b475fcaa0294417.r2.dev/LOOM_PARA_PAUTAR_sin_audio_1_web_1080p.mp4" type="video/mp4" />
             </video>
 
             {/* Overlay con Gradientes Premium (se atenúa en modo Vista Limpia) */}
